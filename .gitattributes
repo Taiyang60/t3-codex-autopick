@@ -1,0 +1,6 @@
+*.cmd -text
+*.ps1 -text
+*.patch -text
+*.gz binary
+*.txt -text
+*.md text eol=lf

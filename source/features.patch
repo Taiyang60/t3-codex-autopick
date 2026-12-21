@@ -1,0 +1,534 @@
+diff --git a/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx b/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx
+index e040d4ba..4be3e6c3 100644
+--- a/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx
++++ b/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx
+@@ -28,10 +28,24 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
+   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
+ });
+ 
+-async function openBootstrapThread(codex: Record<string, unknown>) {
++async function openBootstrapThread(
++  codex: Record<string, unknown>,
++  alternate?: typeof CODEX_PROVIDER,
++) {
+   const thread = { ...threadWithHistory("thread-bootstrap", 0), title: "New thread" };
+   const environment = installFakeEnvironment([thread], {
+-    providers: [codex, CLAUDE_PROVIDER],
++    providers: alternate ? [codex, alternate] : [codex, CLAUDE_PROVIDER],
++    settings: alternate
++      ? {
++          codexEarliestReset: true,
++          providerInstances: Object.fromEntries(
++            [CODEX_PROVIDER, alternate].map((p) => [
++              p.instanceId,
++              { driver: "codex", enabled: true, config: {} },
++            ]),
++          ),
++        }
++      : {},
+     acceptCommands: true,
+   });
+   __setClientSettingsForTests({
+@@ -97,3 +111,37 @@ it("keeps Codex while it is still being checked", async () => {
+ 
+   await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
+ });
++
++it("dispatches the same model on the Codex instance resetting first", async () => {
++  const account = (instanceId: string, minutes: number) => ({
++    ...CODEX_PROVIDER,
++    instanceId,
++    usageLimits: {
++      checkedAt: new Date().toISOString(),
++      windows: [
++        {
++          id: "primary",
++          kind: "session",
++          label: "Session",
++          usedPercent: 40,
++          resetsAt: new Date(Date.now() + minutes * 60000).toISOString(),
++        },
++      ],
++    },
++  });
++  await using _app = await openBootstrapThread(
++    account(CODEX_PROVIDER.instanceId, 163),
++    account("codex-c", 12),
++  );
++  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
++  await userEvent.click(page.getByTestId("composer-editor"));
++  await userEvent.keyboard("hello{Enter}");
++  await vi.waitFor(() =>
++    expect(dispatchedCommands()).toContainEqual(
++      expect.objectContaining({
++        type: "message.dispatch",
++        modelSelection: expect.objectContaining({ instanceId: "codex-c", model: "gpt-5.4" }),
++      }),
++    ),
++  );
++});
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 4b7a42a7..888c055d 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -12,7 +12,10 @@ import {
+ } from "./chat/runtimeModeConfig";
+ import { workspaceAreaProps } from "../lib/workspaceFocus";
+ import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+-import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
++import {
++  resolveNewThreadModelSelection,
++  selectEarliestResetAccount,
++} from "@t3tools/shared/usageLimits";
+ import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
+ import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
+ import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
+@@ -3619,7 +3622,7 @@ export default function ChatView(props: ChatViewProps) {
+     setPendingServerThreadStartFromOriginByThreadId,
+     scheduleComposerFocus: scheduleComposerFocusStable,
+   });
+-  const { onResume, isResuming } = useComposerResume({
++  const { onResume, resumeWithSelection, isResuming } = useComposerResume({
+     environmentId,
+     routeThreadKey,
+     currentRouteThreadKeyRef,
+@@ -3639,7 +3642,59 @@ export default function ChatView(props: ChatViewProps) {
+     scrollToEnd,
+     setThreadError,
+   });
++  // Only a live transition can trigger continuation. Opening an old failure must never send.
++  const observedRun = useRef<{ key: string; id: string } | null>(null);
++  useEffect(() => {
++    if (!settings.codexEarliestReset || !serverLatestRun || modelPickerLockedProvider != null) {
++      observedRun.current = null;
++      return;
++    }
++    if (["preparing", "starting", "running", "waiting"].includes(serverLatestRun.status)) {
++      observedRun.current = { key: routeThreadKey, id: serverLatestRun.runId };
++      return;
++    }
++    if (
++      observedRun.current?.key !== routeThreadKey ||
++      observedRun.current.id !== serverLatestRun.runId ||
++      serverLatestRun.status !== "failed" ||
++      !limitRecoveryRun ||
++      !canResume ||
++      resumableRunId !== serverLatestRun.runId ||
++      !serverProjection ||
++      hasHeldQueuedRuns ||
++      isSendBusy ||
++      isResuming ||
++      threadDetailLoading ||
++      activeEnvironmentUnavailable ||
++      isRevertingCheckpoint ||
++      localCheckoutBranchMismatch ||
++      missingWorkspace ||
++      !activeThread
++    )
++      return;
++    observedRun.current = null;
++    const failed = serverProjection.runs.find((run) => run.id === resumableRunId);
++    if (
++      !failed ||
++      failed.manualContinuationOfRunId ||
++      failed.usageLimitContinuationOfRunId ||
++      failed.delegatedTaskId ||
++      activeThread.snoozedUntil ||
++      activeThread.archivedAt
++    )
++      return;
++    const next = selectEarliestResetAccount(
++      failed.modelSelection,
++      serverThreadProviders,
++      settings,
++      activeThread.projectId,
++      Date.now(),
++      failed.providerInstanceId,
++    );
++    if (next.instanceId !== failed.providerInstanceId) void resumeWithSelection(next);
++  });
+   const { onSend, captureDetachedSend } = useComposerSend({
++    accountLocked: modelPickerLockedProvider != null,
+     environmentId,
+     workspaceMissing: missingWorkspace !== null,
+     routeThreadKey,
+diff --git a/apps/web/src/components/chat/useComposerResume.ts b/apps/web/src/components/chat/useComposerResume.ts
+index 8ec4693f..bbe5755f 100644
+--- a/apps/web/src/components/chat/useComposerResume.ts
++++ b/apps/web/src/components/chat/useComposerResume.ts
+@@ -3,6 +3,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ 
+ import {
+   type EnvironmentId,
++  type ModelSelection,
+   type ProviderInteractionMode,
+   type RunId,
+   type RuntimeMode,
+@@ -89,7 +90,7 @@ export function useComposerResume(input: ComposerResumeInput) {
+   const isResuming = resumingThreadKeys.has(routeThreadKey);
+   const { sendInFlight: sendInFlightRef } = draftSendState(routeThreadKey);
+ 
+-  const onResume = async () => {
++  const resumeWithSelection = async (override?: ModelSelection) => {
+     if (
+       !activeThread ||
+       !canResume ||
+@@ -113,7 +114,8 @@ export function useComposerResume(input: ComposerResumeInput) {
+       }
+       // Read before the first await: the composer follows the route, so after the user switches
+       // threads it holds the other thread's model.
+-      const modelSelection = composerRef.current?.getSendContext().selectedModelSelection;
++      const modelSelection =
++        override ?? composerRef.current?.getSendContext().selectedModelSelection;
+       const createdAt = new Date().toISOString();
+       const settingsResult = await persistThreadSettingsForNextTurn({
+         threadId,
+@@ -167,5 +169,5 @@ export function useComposerResume(input: ComposerResumeInput) {
+     });
+   };
+ 
+-  return { onResume, isResuming };
++  return { onResume: () => resumeWithSelection(), resumeWithSelection, isResuming };
+ }
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index adf5f962..72accfa0 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -24,7 +24,7 @@ import {
+   withMessageContext,
+   makeThreadErrorSetter,
+ } from "../ChatView.logic";
+-import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
++import { selectEarliestResetAccount, isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+ import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
+ import {
+   AuthOrchestrationOperateScope,
+@@ -252,6 +252,7 @@ interface ComposerSendInput {
+   readonly activeProjectDefaultModelSelection: ModelSelection | null;
+   readonly activeMessageCount: number;
+   readonly isServerThread: boolean;
++  readonly accountLocked?: boolean;
+   readonly isLocalDraftThread: boolean;
+   readonly isGitRepo: boolean;
+   /** Undefined until the project folder's Git status has loaded. */
+@@ -883,8 +884,26 @@ export function useComposerSend(input: ComposerSendInput) {
+       selectedModel: ctxSelectedModel,
+       selectedProviderModels: ctxSelectedProviderModels,
+       selectedPromptEffort: ctxSelectedPromptEffort,
+-      selectedModelSelection: ctxSelectedModelSelection,
++      selectedModelSelection: requestedSelection,
+     } = sendCtx;
++    const config = readEnvironmentPresentation(activeThread.environmentId)?.serverConfig;
++    const ctxSelectedModelSelection =
++      config?.settings.codexEarliestReset &&
++      !input.accountLocked &&
++      phase !== "connecting" &&
++      phase !== "running" &&
++      dispatchMode === "auto" &&
++      !queuedRunEdit.isEditing
++        ? selectEarliestResetAccount(
++            requestedSelection,
++            appAtomRegistry
++              .get(environmentPresentations.presentationsWithProvidersAtom)
++              .get(activeThread.environmentId)?.serverConfig?.providers ?? [],
++            config.settings,
++            activeThread.projectId,
++            Date.now(),
++          )
++        : requestedSelection;
+     const { images: composerImages, previewAnnotations: composerPreviewAnnotations } =
+       mergeDirectPreviewAnnotation({
+         images: sendContextImages,
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index 9e2061d5..63376b81 100644
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -549,6 +549,9 @@ export function useSettingsRestore(onRestored?: () => void) {
+     ...(settings.sidebarAutoSettleOnMerge !== DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge
+       ? [gt`Auto-settle merged threads`]
+       : []),
++    ...(settings.codexEarliestReset !== DEFAULT_UNIFIED_SETTINGS.codexEarliestReset
++      ? [gt`Codex 自动选号`]
++      : []),
+     ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
+       ? [gt`Resume after usage limits`]
+       : []),
+@@ -752,6 +755,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
+       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
+       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
++      codexEarliestReset: DEFAULT_UNIFIED_SETTINGS.codexEarliestReset,
+       autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
+       snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
+       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
+@@ -2169,6 +2173,22 @@ export function ThreadsSettingsPanel() {
+       ) : null}
+ 
+       <SettingsSection id="usage-limits" title={gt`Usage limits`}>
++        <SettingsRow
++          serverScoped
++          {...setting("codex-earliest-reset")}
++          description={gt`发送消息时优先使用会话额度最早刷新的可用 Codex 账号，保持模型和推理设置不变。`}
++          settingKeys={["codexEarliestReset"]}
++          control={
++            <ScopedSwitch
++              settingKeys={["codexEarliestReset"]}
++              checked={settings.codexEarliestReset}
++              onCheckedChange={(checked) =>
++                updateSettings({ codexEarliestReset: Boolean(checked) })
++              }
++              aria-label={gt`Codex 自动选号`}
++            />
++          }
++        />
+         <SettingsRow
+           serverScoped
+           {...setting("auto-resume-limited-threads")}
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 4d8f0e5c..e5cafffb 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -548,6 +548,12 @@ const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/threads",
+     searchTerms: [msg("usage quota rate limit reset wake recover continue")],
+   },
++  {
++    id: "codex-earliest-reset",
++    title: msg("Codex 自动选号"),
++    to: "/settings/threads",
++    searchTerms: [msg("Codex 额度 刷新 自动切换账号 quota")],
++  },
+   {
+     id: "auto-resume-limited-threads",
+     title: msg("Resume after usage limits"),
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 90b81e8a..5fa07477 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1587,6 +1587,7 @@ export const ServerSettings = Schema.Struct({
+   ),
+   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
++  codexEarliestReset: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   snoozePresets: SnoozePresetSettings.pipe(
+     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
+@@ -2382,6 +2383,7 @@ export const ServerSettingsPatch = Schema.Struct({
+   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
+   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
++  codexEarliestReset: Schema.optionalKey(Schema.Boolean),
+   autoResumeLimitedThreads: Schema.optionalKey(Schema.Boolean),
+   snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
+   snoozePresets: Schema.optionalKey(SnoozePresetSettings),
+diff --git a/packages/shared/src/usageLimits.test.ts b/packages/shared/src/usageLimits.test.ts
+index d152f4e4..76836cbd 100644
+--- a/packages/shared/src/usageLimits.test.ts
++++ b/packages/shared/src/usageLimits.test.ts
+@@ -1,6 +1,7 @@
+ import {
+   DEFAULT_SERVER_SETTINGS,
+   EnvironmentId,
++  ProjectId,
+   ProviderDriverKind,
+   ProviderInstanceId,
+   type ServerProvider,
+@@ -22,6 +23,7 @@ import {
+   paceRemainingPercent,
+   usageLimitDisplayPercent,
+   resolveNewThreadModelSelection,
++  selectEarliestResetAccount,
+   unshownFailedHubAccounts,
+ } from "./usageLimits.ts";
+ 
+@@ -221,6 +223,82 @@ describe("new thread model fallback", () => {
+   );
+ });
+ 
++describe("Codex account routing", () => {
++  const selection = {
++    instanceId: ProviderInstanceId.make("A"),
++    model: "test",
++    options: [{ id: "effort", value: "high" }],
++  };
++  const account = (id: string, minutes: number, usedPercent: number, weekly = 50) =>
++    provider({
++      instanceId: ProviderInstanceId.make(id),
++      models: [{ slug: "test", name: "test", isCustom: false, capabilities: null }],
++      usageLimits: {
++        checkedAt: new Date(now).toISOString(),
++        windows: [
++          { ...window, usedPercent, resetsAt: new Date(now + minutes * 60000).toISOString() },
++          { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: weekly },
++        ],
++      },
++    });
++  const pick = (providers: ServerProvider[], enabled = true) =>
++    selectEarliestResetAccount(
++      selection,
++      providers,
++      {
++        ...DEFAULT_SERVER_SETTINGS,
++        codexEarliestReset: enabled,
++        providerInstances: Object.fromEntries(
++          providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true, config: {} }]),
++        ),
++      },
++      ProjectId.make("project"),
++      now,
++    );
++  it("preserves the model over a cross-model fallback and skips the failed account on retry", () => {
++    const providers = [account("A", 5, 100), account("B", 10, 20), account("C", 12, 20)];
++    const settings = {
++      ...DEFAULT_SERVER_SETTINGS,
++      codexEarliestReset: true,
++      providerInstances: Object.fromEntries(
++        providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true, config: {} }]),
++      ),
++    };
++    const projectId = ProjectId.make("project");
++    const next = resolveNewThreadModelSelection({
++      defaultSelection: selection,
++      fallbackSelection: { instanceId: ProviderInstanceId.make("B"), model: "other" },
++      providers,
++      settings,
++      projectId,
++      now,
++    }).selection!;
++    expect(next).toEqual({ ...selection, instanceId: "B" });
++    expect(
++      selectEarliestResetAccount(next, providers, settings, projectId, now, next.instanceId),
++    ).toEqual({ ...selection, instanceId: "C" });
++  });
++  it("routes before exhaustion and re-evaluates after reset without changing options", () => {
++    const pool = [account("A", 163, 87), account("B", 143, 69), account("C", 12, 47)];
++    expect(pick(pool)).toEqual({ ...selection, instanceId: "C" });
++    expect(pick(pool, false)).toBe(selection);
++    expect(pick([...pool.slice(0, 2), account("C", 300, 0)]).instanceId).toBe("B");
++  });
++  it("ignores spent, incompatible and unreadable accounts and breaks ties by remaining quota", () => {
++    expect(
++      pick([
++        account("A", 5, 100),
++        account("B", 6, 20, 100),
++        { ...account("C", 7, 10), models: [] },
++        provider({}),
++        account("D", 10, 80),
++        account("E", 10, 20),
++      ]).instanceId,
++    ).toBe("E");
++    expect(pick([account("A", 5, 100), account("B", 6, 20, 100)])).toBe(selection);
++  });
++});
++
+ describe("pace", () => {
+   it("shows consumed quota and elapsed pace when used display is selected", () => {
+     expect(usageLimitDisplayPercent(80, false)).toBe(80);
+diff --git a/packages/shared/src/usageLimits.ts b/packages/shared/src/usageLimits.ts
+index 97c37300..25a71663 100644
+--- a/packages/shared/src/usageLimits.ts
++++ b/packages/shared/src/usageLimits.ts
+@@ -160,9 +160,28 @@ export function resolveNewThreadModelSelection(input: {
+ }) {
+   const selection = input.explicitSelection ?? input.defaultSelection;
+   const unchanged = { selection, fallback: null };
+-  if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
++  if (input.explicitSelection || !selection) return unchanged;
+   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
+   const window = exhaustedUsageWindow(provider, input.now, selection.model);
++  if (
++    window &&
++    provider?.driver === "codex" &&
++    !provider.auth.endpoint &&
++    input.settings?.codexEarliestReset &&
++    input.projectId
++  ) {
++    const next = selectEarliestResetAccount(
++      selection,
++      input.providers,
++      input.settings,
++      input.projectId,
++      input.now,
++    );
++    return next === selection
++      ? unchanged
++      : { selection: next, fallback: { provider, resetsAt: window.resetsAt ?? null } };
++  }
++  if (!input.fallbackSelection) return unchanged;
+   const fallback = input.providers.find(
+     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
+   );
+@@ -1266,3 +1285,73 @@ export function collectProviderUsageLimits(
+   }
+   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
+ }
++
++/** Route only among direct Codex instances in this project. Never change model or options. */
++export function selectEarliestResetAccount(
++  selection: ModelSelection,
++  providers: readonly ServerProvider[],
++  settings: ServerSettings,
++  projectId: ProjectId,
++  now: number,
++  exclude?: ProviderInstanceId,
++): ModelSelection {
++  if (!settings.codexEarliestReset || selection.model === "default") return selection;
++  const current = providers.find((p) => p.instanceId === selection.instanceId);
++  if (
++    current?.driver !== "codex" ||
++    current.auth.endpoint ||
++    !current.enabled ||
++    !resolveProjectProviderInstanceEnabled(settings, projectId, current.instanceId)
++  )
++    return selection;
++  let best = selection.instanceId;
++  let earliest = Infinity;
++  let leastUsed = Infinity;
++  for (const p of providers) {
++    if (p.instanceId === exclude) continue;
++    const limits = p.usageLimits;
++    if (
++      p.driver !== "codex" ||
++      p.auth.endpoint ||
++      p.auth.status !== "authenticated" ||
++      !p.enabled ||
++      !p.installed ||
++      p.status === "error" ||
++      p.status === "disabled" ||
++      !isProviderAvailable(p) ||
++      !limits ||
++      limits.unavailable ||
++      limits.needsUsageAccess ||
++      !resolveProjectProviderInstanceEnabled(settings, projectId, p.instanceId) ||
++      !p.models.some((m) => m.slug === selection.model) ||
++      exhaustedUsageWindow(p, now, selection.model)
++    )
++      continue;
++    const windows = planUsageWindows(p.driver, limits.windows).filter(
++      (w) =>
++        (!w.modelIds || w.modelIds.includes(selection.model)) &&
++        (!w.providerIds || w.providerIds.includes(selection.model.split("/")[0] ?? "")),
++    );
++    const session = windows.find((w) => w.kind === "session");
++    const reset = Date.parse(session?.resetsAt ?? "");
++    const used = session?.usedPercent;
++    if (
++      !Number.isFinite(reset) ||
++      reset <= now ||
++      used == null ||
++      used >= 100 ||
++      windows.some((w) => w.kind === "weekly" && (w.usedPercent == null || w.usedPercent >= 100))
++    )
++      continue;
++    if (
++      reset < earliest ||
++      (reset === earliest &&
++        (used < leastUsed || (used === leastUsed && p.instanceId === selection.instanceId)))
++    ) {
++      earliest = reset;
++      leastUsed = used;
++      best = p.instanceId;
++    }
++  }
++  return best === selection.instanceId ? selection : { ...selection, instanceId: best };
++}

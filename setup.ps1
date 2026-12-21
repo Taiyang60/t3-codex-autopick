@@ -11,7 +11,7 @@ $backup="$file.before-autopick"
 $delta=Join-Path $PSScriptRoot 'changes.gz'
 function Get-PackageHash($path){(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash}
 $orig='0E80EF3AA000B12C590302031052BEC4CEBF37B5CA3E835B38D498786A148B3C'
-$patched='AB983A78F3989C0943C263FB7BF8E87FFA47AF85E83B1F56151D4FB0F00BB9FB'
+$patched='7F16621C0C772CEC6B2B3AC3E0B8EF511DF35ED7F705590DCA29E3462D7413FC'
 $current=Get-PackageHash $file
 if($Remove){
  if($current -eq $orig){Write-Host '已是原版。';return}
@@ -25,7 +25,7 @@ if($Remove){
 if($current -eq $patched){Write-Host '已安装。';return}
 if($current -ne $orig){throw '仅支持匹配的 Windows x64 0.1.17 原版，未修改程序。'}
 if(Test-Path -LiteralPath $backup){throw '已有备份，未覆盖。'}
-if((Get-PackageHash $delta) -ne '2A248EFC4839C8267EC6426BCDB5D2F9A7ED8DBF8C8AB11E8CA8605E2221A156'){throw '补丁校验失败。'}
+if((Get-PackageHash $delta) -ne '7D44B058C0B883537A569136618B7E089AFF5EB59C3076AF50B91787EE6E374C'){throw '补丁校验失败。'}
 Add-Type -TypeDefinition @"
 using System;
 using System.IO;
@@ -40,7 +40,7 @@ public static class AutoPickDelta {
    for(;;) {
     int n=reader.ReadInt32();
     if(n==0)break;
-    if(file.Position+Math.Abs((long)n)>264597968L)throw new InvalidDataException();
+    if(file.Position+Math.Abs((long)n)>265512109L)throw new InvalidDataException();
     if(n>0)file.Write(original,reader.ReadInt32(),n);
     else {byte[] bytes=reader.ReadBytes(-n);if(bytes.Length!=-n)throw new EndOfStreamException();file.Write(bytes,0,bytes.Length);}
    }

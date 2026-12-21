@@ -68,10 +68,10 @@ index e040d4ba..4be3e6c3 100644
 +  );
 +});
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 4b7a42a7..888c055d 100644
+index 4b7a42a7..436af7d3 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -12,7 +12,10 @@ import {
+@@ -12,7 +12,12 @@ import {
  } from "./chat/runtimeModeConfig";
  import { workspaceAreaProps } from "../lib/workspaceFocus";
  import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
@@ -79,11 +79,13 @@ index 4b7a42a7..888c055d 100644
 +import {
 +  resolveNewThreadModelSelection,
 +  selectEarliestResetAccount,
++  codexAccountPool,
++  codexQuotaNeedsRefresh,
 +} from "@t3tools/shared/usageLimits";
  import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
  import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
  import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
-@@ -3619,7 +3622,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3619,7 +3624,7 @@ export default function ChatView(props: ChatViewProps) {
      setPendingServerThreadStartFromOriginByThreadId,
      scheduleComposerFocus: scheduleComposerFocusStable,
    });
@@ -92,11 +94,38 @@ index 4b7a42a7..888c055d 100644
      environmentId,
      routeThreadKey,
      currentRouteThreadKeyRef,
-@@ -3639,7 +3642,59 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3639,7 +3644,86 @@ export default function ChatView(props: ChatViewProps) {
      scrollToEnd,
      setThreadError,
    });
 +  // Only a live transition can trigger continuation. Opening an old failure must never send.
++  const refreshQuota = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
++  const quotaRetryAfter = useRef(new Map<string, number>());
++  const refreshExpiredAccounts = useStableCallback(() => {
++    if (!settings.codexEarliestReset || !providerEnvironmentId || document.hidden) return;
++    const now = Date.now();
++    for (const account of codexAccountPool(providerStatuses)) {
++      const key = JSON.stringify([providerEnvironmentId, account.instanceId]);
++      if (!codexQuotaNeedsRefresh(account, now) || (quotaRetryAfter.current.get(key) ?? 0) > now)
++        continue;
++      quotaRetryAfter.current.set(key, now + 120_000);
++      void refreshQuota({
++        environmentId: providerEnvironmentId,
++        input: { instanceId: account.instanceId, limitsOnly: true, fresh: true },
++      }).catch(() => { /* Keep the last snapshot and retry after the cooldown. */ });
++    }
++  });
++  useEffect(() => {
++    if (!settings.codexEarliestReset || !providerEnvironmentId) return;
++    refreshExpiredAccounts();
++    const timer = window.setInterval(refreshExpiredAccounts, 15_000);
++    document.addEventListener("visibilitychange", refreshExpiredAccounts);
++    return () => {
++      window.clearInterval(timer);
++      document.removeEventListener("visibilitychange", refreshExpiredAccounts);
++    };
++  }, [providerEnvironmentId, settings.codexEarliestReset, refreshExpiredAccounts]);
++
 +  const observedRun = useRef<{ key: string; id: string } | null>(null);
 +  useEffect(() => {
 +    if (!settings.codexEarliestReset || !serverLatestRun || modelPickerLockedProvider != null) {
@@ -240,10 +269,18 @@ index adf5f962..72accfa0 100644
        mergeDirectPreviewAnnotation({
          images: sendContextImages,
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
-index 9e2061d5..63376b81 100644
+index 9e2061d5..d816a828 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
 +++ b/apps/web/src/components/settings/SettingsPanels.tsx
-@@ -549,6 +549,9 @@ export function useSettingsRestore(onRestored?: () => void) {
+@@ -100,6 +100,7 @@ import {
+   useEnvironments,
+   usePrimaryEnvironmentId,
+ } from "../../state/environments";
++import { codexAccountPool, codexQuotaNeedsRefresh } from "@t3tools/shared/usageLimits";
+ import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
+ import { Button } from "../ui/button";
+ import { DraftInput } from "../ui/draft-input";
+@@ -549,6 +550,9 @@ export function useSettingsRestore(onRestored?: () => void) {
      ...(settings.sidebarAutoSettleOnMerge !== DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge
        ? [gt`Auto-settle merged threads`]
        : []),
@@ -253,7 +290,7 @@ index 9e2061d5..63376b81 100644
      ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
        ? [gt`Resume after usage limits`]
        : []),
-@@ -752,6 +755,7 @@ export function useSettingsRestore(onRestored?: () => void) {
+@@ -752,6 +756,7 @@ export function useSettingsRestore(onRestored?: () => void) {
        sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
        sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
        sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
@@ -261,14 +298,35 @@ index 9e2061d5..63376b81 100644
        autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
        snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
        snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
-@@ -2169,6 +2173,22 @@ export function ThreadsSettingsPanel() {
+@@ -2053,6 +2058,18 @@ export function ThreadsSettingsPanel() {
+     (environment?.serverConfig
+       ? providersByEnvironment.get(environment.environmentId)
+       : undefined) ?? EMPTY_SERVER_PROVIDERS;
++  const accounts = codexAccountPool(serverProviders);
++  const accountSummary = accounts.map((p) => {
++    const session = p.usageLimits?.windows.find((w) => w.kind === "session");
++    const weekly = p.usageLimits?.windows.find((w) => w.kind === "weekly");
++    const status = !p.installed || p.auth.status !== "authenticated" || p.status === "error" ||
++      p.availability === "unavailable" || p.usageLimits?.needsUsageAccess ? "不可用"
++      : codexQuotaNeedsRefresh(p, Date.now()) ? "待刷新"
++      : weekly && (weekly.usedPercent ?? 100) >= 100 ? "周额度不足或未知"
++      : session?.usedPercent == null || !session.resetsAt ? "无会话数据"
++      : "剩余 " + (100 - session.usedPercent) + "%";
++    return (p.displayName ?? p.instanceId) + " " + status;
++  });
+   const supportsAutoSettlementScope = connectedEnvironments.every(
+     (target) => target.serverConfig?.environment.capabilities.threadAutoSettlementScope === true,
+   );
+@@ -2169,6 +2186,24 @@ export function ThreadsSettingsPanel() {
        ) : null}
  
        <SettingsSection id="usage-limits" title={gt`Usage limits`}>
 +        <SettingsRow
 +          serverScoped
 +          {...setting("codex-earliest-reset")}
-+          description={gt`发送消息时优先使用会话额度最早刷新的可用 Codex 账号，保持模型和推理设置不变。`}
++          description={gt`发送消息时优先使用会话额度最早刷新的可用 Codex 账号，保持模型和推理设置不变。` +
++            (environment ? " 已识别 " + accounts.length + " 个启用的直连账号。 " + accountSummary.join(" · ")
++              : " 选择具体环境可查看账号数量和额度。")}
 +          settingKeys={["codexEarliestReset"]}
 +          control={
 +            <ScopedSwitch
@@ -322,7 +380,7 @@ index 90b81e8a..5fa07477 100644
    snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
    snoozePresets: Schema.optionalKey(SnoozePresetSettings),
 diff --git a/packages/shared/src/usageLimits.test.ts b/packages/shared/src/usageLimits.test.ts
-index d152f4e4..76836cbd 100644
+index d152f4e4..16fd079b 100644
 --- a/packages/shared/src/usageLimits.test.ts
 +++ b/packages/shared/src/usageLimits.test.ts
 @@ -1,6 +1,7 @@
@@ -333,15 +391,17 @@ index d152f4e4..76836cbd 100644
    ProviderDriverKind,
    ProviderInstanceId,
    type ServerProvider,
-@@ -22,6 +23,7 @@ import {
+@@ -22,6 +23,9 @@ import {
    paceRemainingPercent,
    usageLimitDisplayPercent,
    resolveNewThreadModelSelection,
 +  selectEarliestResetAccount,
++  codexAccountPool,
++  codexQuotaNeedsRefresh,
    unshownFailedHubAccounts,
  } from "./usageLimits.ts";
  
-@@ -221,6 +223,82 @@ describe("new thread model fallback", () => {
+@@ -221,6 +225,95 @@ describe("new thread model fallback", () => {
    );
  });
  
@@ -400,6 +460,19 @@ index d152f4e4..76836cbd 100644
 +      selectEarliestResetAccount(next, providers, settings, projectId, now, next.instanceId),
 +    ).toEqual({ ...selection, instanceId: "C" });
 +  });
++  it("discovers added and removed accounts and waits for fresh quota after reset", () => {
++    const pool = ["A", "B", "C", "D"].map((id) => account(id, 30, 100));
++    const five = [...pool, account("E", 15, 67)];
++    expect(codexAccountPool(five)).toHaveLength(5);
++    expect(pick(five).instanceId).toBe("E");
++    const expired = account("sixth", -1, 100);
++    expect(codexQuotaNeedsRefresh(expired, now)).toBe(true);
++    expect(pick([...five, expired]).instanceId).toBe("E");
++    const recovered = account("sixth", 3, 0);
++    expect(codexQuotaNeedsRefresh(recovered, now)).toBe(false);
++    expect(pick([...five, recovered])).toEqual({ ...selection, instanceId: "sixth" });
++    expect(pick(five).instanceId).toBe("E");
++  });
 +  it("routes before exhaustion and re-evaluates after reset without changing options", () => {
 +    const pool = [account("A", 163, 87), account("B", 143, 69), account("C", 12, 47)];
 +    expect(pick(pool)).toEqual({ ...selection, instanceId: "C" });
@@ -425,7 +498,7 @@ index d152f4e4..76836cbd 100644
    it("shows consumed quota and elapsed pace when used display is selected", () => {
      expect(usageLimitDisplayPercent(80, false)).toBe(80);
 diff --git a/packages/shared/src/usageLimits.ts b/packages/shared/src/usageLimits.ts
-index 97c37300..25a71663 100644
+index 97c37300..e5f57d2e 100644
 --- a/packages/shared/src/usageLimits.ts
 +++ b/packages/shared/src/usageLimits.ts
 @@ -160,9 +160,28 @@ export function resolveNewThreadModelSelection(input: {
@@ -458,10 +531,23 @@ index 97c37300..25a71663 100644
    const fallback = input.providers.find(
      (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
    );
-@@ -1266,3 +1285,73 @@ export function collectProviderUsageLimits(
+@@ -1266,3 +1285,83 @@ export function collectProviderUsageLimits(
    }
    return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
  }
++
++export function codexAccountPool(providers: readonly ServerProvider[]) {
++  return providers.filter((p) => p.driver === "codex" && p.enabled && !p.auth.endpoint);
++}
++
++export function codexQuotaNeedsRefresh(p: ServerProvider, now: number) {
++  if (!p.installed || p.auth.status !== "authenticated" || p.usageLimits?.needsUsageAccess)
++    return false;
++  const windows = planUsageWindows(p.driver, p.usageLimits?.windows ?? []);
++  return Boolean(p.usageLimits?.unavailable) || windows.length === 0 ||
++    windows.some((w) => (w.kind === "session" || w.kind === "weekly") &&
++      Date.parse(w.resetsAt ?? "") <= now);
++}
 +
 +/** Route only among direct Codex instances in this project. Never change model or options. */
 +export function selectEarliestResetAccount(
@@ -484,14 +570,11 @@ index 97c37300..25a71663 100644
 +  let best = selection.instanceId;
 +  let earliest = Infinity;
 +  let leastUsed = Infinity;
-+  for (const p of providers) {
++  for (const p of codexAccountPool(providers)) {
 +    if (p.instanceId === exclude) continue;
 +    const limits = p.usageLimits;
 +    if (
-+      p.driver !== "codex" ||
-+      p.auth.endpoint ||
 +      p.auth.status !== "authenticated" ||
-+      !p.enabled ||
 +      !p.installed ||
 +      p.status === "error" ||
 +      p.status === "disabled" ||

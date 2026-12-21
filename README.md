@@ -6,6 +6,8 @@
 
 **适用范围** 为 Windows x64 的特定 T3 Code 0.1.17 构建。此非官方增量补丁会更换应用的 `resources/server.asar`。安装器会校验原版、补丁与输出文件，版本号相同但文件不匹配也会停止。
 
+新版 1.1 自动统计当前环境中启用的直连 Codex 实例，设置中显示各账号会话余量。对话页可见时每 15 秒检查本地额度时间，仅在数据缺失、不可用或已到期时请求刷新，同一账号重试间隔两分钟。旧版用户请先用旧版卸载程序还原原版。
+
 ## 安装
 
 1. 下载 [Releases](https://github.com/Taiyang60/t3-codex-autopick/releases/latest) 中的 **Codex-AutoPick.zip**，完整解压。先阅读 [安装脚本](setup.ps1)，预留 1 GB 空间。
@@ -34,6 +36,8 @@
 [源码改动与测试](source/features.patch) 基于 [T3 Code 92faad22](https://github.com/pingdotgg/t3code/tree/92faad22716934ea668dd6c25853b84255fce3f3)。在对应源码根目录执行 `git apply --check <补丁路径>` 检查兼容性。上游许可见 [source/LICENSE](source/LICENSE)。
 
 ## English
+
+Version 1.1 detects enabled direct Codex instances and refreshes expired quotas in visible chats. Uninstall the previous patch before upgrading.
 
 AutoPick prefers the eligible direct Codex instance with the earliest upcoming session reset, keeping the selected model and options. This community patch targets one **Windows x64 T3 Code 0.1.17** build only. It checks the original archive hash above and refuses unknown builds.
 

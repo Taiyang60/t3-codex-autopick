@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx b/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx
-index e040d4ba..4be3e6c3 100644
+index e040d4ba..498e1773 100644
 --- a/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx
 +++ b/apps/web/src/components/ChatView.bootstrapThreadModel.browser.test.tsx
 @@ -28,10 +28,24 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
@@ -29,7 +29,7 @@ index e040d4ba..4be3e6c3 100644
      acceptCommands: true,
    });
    __setClientSettingsForTests({
-@@ -97,3 +111,37 @@ it("keeps Codex while it is still being checked", async () => {
+@@ -97,3 +111,39 @@ it("keeps Codex while it is still being checked", async () => {
  
    await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
  });
@@ -65,10 +65,12 @@ index e040d4ba..4be3e6c3 100644
 +        modelSelection: expect.objectContaining({ instanceId: "codex-c", model: "gpt-5.4" }),
 +      }),
 +    ),
++    { timeout: 8000 },
 +  );
 +});
++
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 4b7a42a7..436af7d3 100644
+index 4b7a42a7..167e8a58 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -12,7 +12,12 @@ import {
@@ -85,47 +87,90 @@ index 4b7a42a7..436af7d3 100644
  import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
  import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
  import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
-@@ -3619,7 +3624,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -455,6 +460,7 @@ import {
+ } from "./ChatView.logic";
+ import { useLocalStorage } from "~/hooks/useLocalStorage";
+ import { useComposerHandleContext } from "../composerHandleContext";
++import { environmentPresentations } from "../state/presentation";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+ import { assetEnvironment } from "../state/assets";
+ import {
+@@ -607,6 +613,10 @@ const selectShellTitle = (shell: EnvironmentThreadShell | null) => shell?.title
+ const selectShellWorktreePath = (shell: EnvironmentThreadShell | null) =>
+   shell?.worktreePath ?? null;
+ 
++// Share the cooldown across thread switches and simultaneous chat panes.
++const quotaRefreshAfter = new Map<string, number>();
++const quotaRefreshInterval = 60_000;
++
+ export default function ChatView(props: ChatViewProps) {
+   const gt = useGT();
+   const messages = useMessages();
+@@ -3619,7 +3629,36 @@ export default function ChatView(props: ChatViewProps) {
      setPendingServerThreadStartFromOriginByThreadId,
      scheduleComposerFocus: scheduleComposerFocusStable,
    });
 -  const { onResume, isResuming } = useComposerResume({
++  const refreshQuota = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
 +  const { onResume, resumeWithSelection, isResuming } = useComposerResume({
++    selectResumeAccount: async (requested) => {
++      if (!settings.codexEarliestReset || modelPickerLockedProvider != null ||
++          !activeThread || !limitRecoveryRun || limitRecoveryRun.runId !== resumableRunId)
++        return requested;
++      const failed = serverProjection?.runs.find((r) => r.id === resumableRunId);
++      if (!failed) return requested;
++      const selection = requested ?? failed.modelSelection;
++      const pool = appAtomRegistry
++        .get(environmentPresentations.presentationsWithProvidersAtom)
++        .get(environmentId)?.serverConfig?.providers ?? serverThreadProviders;
++      if (!codexAccountPool(pool).some((p) => p.instanceId === selection.instanceId))
++        return requested;
++      const now = Date.now();
++      const reset = Date.parse(activeThreadShell?.runtime?.usageLimitResetAt ?? "");
++      const next = selectEarliestResetAccount(
++        selection, pool, settings, activeThread.projectId, now,
++        reset > now ? failed.providerInstanceId : undefined,
++      );
++      if (next.instanceId === failed.providerInstanceId) {
++        const account = pool.find((p) => p.instanceId === next.instanceId);
++        const session = account?.usageLimits?.windows.find((w) => w.kind === "session");
++        if (reset > now || !account || codexQuotaNeedsRefresh(account, now) ||
++            (session?.usedPercent ?? 100) >= 100 ||
++            account.usageLimits?.windows.some((w) => w.kind === "weekly" && (w.usedPercent ?? 100) >= 100))
++          return null;
++      }
++      return next;
++    },
      environmentId,
      routeThreadKey,
      currentRouteThreadKeyRef,
-@@ -3639,7 +3644,86 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3639,7 +3678,84 @@ export default function ChatView(props: ChatViewProps) {
      scrollToEnd,
      setThreadError,
    });
-+  // Only a live transition can trigger continuation. Opening an old failure must never send.
-+  const refreshQuota = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
-+  const quotaRetryAfter = useRef(new Map<string, number>());
-+  const refreshExpiredAccounts = useStableCallback(() => {
++  const refreshCachedQuota = useStableCallback(() => {
 +    if (!settings.codexEarliestReset || !providerEnvironmentId || document.hidden) return;
++    if (!codexAccountPool(providerStatuses).length) return;
 +    const now = Date.now();
-+    for (const account of codexAccountPool(providerStatuses)) {
-+      const key = JSON.stringify([providerEnvironmentId, account.instanceId]);
-+      if (!codexQuotaNeedsRefresh(account, now) || (quotaRetryAfter.current.get(key) ?? 0) > now)
-+        continue;
-+      quotaRetryAfter.current.set(key, now + 120_000);
-+      void refreshQuota({
-+        environmentId: providerEnvironmentId,
-+        input: { instanceId: account.instanceId, limitsOnly: true, fresh: true },
-+      }).catch(() => { /* Keep the last snapshot and retry after the cooldown. */ });
-+    }
++    if ((quotaRefreshAfter.get(providerEnvironmentId) ?? 0) > now) return;
++    quotaRefreshAfter.set(providerEnvironmentId, now + quotaRefreshInterval);
++    void refreshQuota({
++      environmentId: providerEnvironmentId,
++      input: { limitsOnly: true, fresh: true },
++    }).catch(() => { /* Retry on the next tick without blocking sends. */ });
 +  });
 +  useEffect(() => {
 +    if (!settings.codexEarliestReset || !providerEnvironmentId) return;
-+    refreshExpiredAccounts();
-+    const timer = window.setInterval(refreshExpiredAccounts, 15_000);
-+    document.addEventListener("visibilitychange", refreshExpiredAccounts);
++    refreshCachedQuota();
++    const timer = window.setInterval(refreshCachedQuota, 15_000);
++    document.addEventListener("visibilitychange", refreshCachedQuota);
 +    return () => {
 +      window.clearInterval(timer);
-+      document.removeEventListener("visibilitychange", refreshExpiredAccounts);
++      document.removeEventListener("visibilitychange", refreshCachedQuota);
 +    };
-+  }, [providerEnvironmentId, settings.codexEarliestReset, refreshExpiredAccounts]);
++  }, [providerEnvironmentId, settings.codexEarliestReset, refreshCachedQuota]);
 +
++  // Only a live transition can trigger continuation. Opening an old failure must never send.
 +  const observedRun = useRef<{ key: string; id: string } | null>(null);
 +  useEffect(() => {
 +    if (!settings.codexEarliestReset || !serverLatestRun || modelPickerLockedProvider != null) {
@@ -157,18 +202,21 @@ index 4b7a42a7..436af7d3 100644
 +      return;
 +    observedRun.current = null;
 +    const failed = serverProjection.runs.find((run) => run.id === resumableRunId);
-+    if (
-+      !failed ||
-+      failed.manualContinuationOfRunId ||
-+      failed.usageLimitContinuationOfRunId ||
-+      failed.delegatedTaskId ||
-+      activeThread.snoozedUntil ||
-+      activeThread.archivedAt
-+    )
++    if (!failed || failed.delegatedTaskId || activeThread.snoozedUntil ||
++        activeThread.archivedAt || activeThreadShell?.limitRecovery?.autoResume === false)
 +      return;
++    // A continuation can itself hit a stale limit. Never retry an instance twice in a chain.
++    const tried = new Set([failed.providerInstanceId]);
++    let previous = failed.manualContinuationOfRunId ?? failed.usageLimitContinuationOfRunId;
++    while (previous) {
++      const parent = serverProjection.runs.find((r) => r.id === previous);
++      if (!parent || tried.has(parent.providerInstanceId)) return;
++      tried.add(parent.providerInstanceId);
++      previous = parent.manualContinuationOfRunId ?? parent.usageLimitContinuationOfRunId;
++    }
 +    const next = selectEarliestResetAccount(
 +      failed.modelSelection,
-+      serverThreadProviders,
++      serverThreadProviders.filter(p => p.instanceId === failed.providerInstanceId || !tried.has(p.instanceId)),
 +      settings,
 +      activeThread.projectId,
 +      Date.now(),
@@ -181,8 +229,71 @@ index 4b7a42a7..436af7d3 100644
      environmentId,
      workspaceMissing: missingWorkspace !== null,
      routeThreadKey,
+diff --git a/apps/web/src/components/chat/useComposerResume.browser.test.tsx b/apps/web/src/components/chat/useComposerResume.browser.test.tsx
+index adcca8da..06e0eb5c 100644
+--- a/apps/web/src/components/chat/useComposerResume.browser.test.tsx
++++ b/apps/web/src/components/chat/useComposerResume.browser.test.tsx
+@@ -42,6 +42,8 @@ function composerShowing(selectedModelSelection: typeof threadAModel) {
+ }
+ 
+ function ResumeButton(props: {
++  readonly selectResumeAccount?: Parameters<typeof useComposerResume>[0]["selectResumeAccount"];
++  readonly onError?: (error: string | null) => void;
+   readonly composerRef: ComposerHandleRef;
+   readonly persistSettings: () => Promise<AtomCommandResult<void, unknown>>;
+ }) {
+@@ -59,11 +61,12 @@ function ResumeButton(props: {
+     activeEnvironmentUnavailable: false,
+     runtimeMode: "full-access",
+     localCheckoutBranchMismatch: null,
++    ...(props.selectResumeAccount ? { selectResumeAccount: props.selectResumeAccount } : {}),
+     composerRef: props.composerRef,
+     persistThreadSettingsForNextTurn: props.persistSettings,
+     clearUsageLimitsFor: () => undefined,
+     scrollToEnd: () => undefined,
+-    setThreadError: () => undefined,
++    setThreadError: (_, error) => props.onError?.(error),
+   });
+   return (
+     <button type="button" onClick={() => void onResume()}>
+@@ -72,6 +75,35 @@ function ResumeButton(props: {
+   );
+ }
+ 
++it("uses the refreshed account for a manual quota continuation", async () => {
++  const { startedTurn } = setup();
++  const selected = { ...threadAModel, instanceId: ProviderInstanceId.make("codex_4"), model: "gpt-6.2-sol" };
++  const recovered = { ...selected, instanceId: ProviderInstanceId.make("codex_5") };
++  const pick = vi.fn(async () => recovered);
++  await using screen = await render(
++    <ResumeButton composerRef={{ current: composerShowing(selected) }}
++      persistSettings={async () => AsyncResult.success(undefined)} selectResumeAccount={pick} />,
++  );
++  await screen.getByRole("button", { name: "Resume" }).click();
++  expect(await startedTurn.promise).toMatchObject({
++    threadId: threadA, manualContinuationOfRunId: "run:interrupted", modelSelection: recovered,
++  });
++  expect(pick).toHaveBeenCalledWith(selected);
++});
++
++it("does not dispatch when all accounts are exhausted", async () => {
++  const { startedTurn } = setup();
++  const dispatch = vi.spyOn(startedTurn, "resolve");
++  const onError = vi.fn();
++  await using screen = await render(
++    <ResumeButton composerRef={{ current: composerShowing(threadAModel) }} onError={onError}
++      persistSettings={async () => AsyncResult.success(undefined)} selectResumeAccount={async () => null} />,
++  );
++  await screen.getByRole("button", { name: "Resume" }).click();
++  expect(onError).toHaveBeenCalledWith(expect.stringContaining("已暂停恢复"));
++  expect(dispatch).not.toHaveBeenCalled();
++});
++
+ it("continues on the resumed thread's model after the composer moves to another thread", async () => {
+   const { startedTurn } = setup();
+   const settingsPersisted = deferred<AtomCommandResult<void, unknown>>();
 diff --git a/apps/web/src/components/chat/useComposerResume.ts b/apps/web/src/components/chat/useComposerResume.ts
-index 8ec4693f..bbe5755f 100644
+index 8ec4693f..0a5c40a1 100644
 --- a/apps/web/src/components/chat/useComposerResume.ts
 +++ b/apps/web/src/components/chat/useComposerResume.ts
 @@ -3,6 +3,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -193,7 +304,15 @@ index 8ec4693f..bbe5755f 100644
    type ProviderInteractionMode,
    type RunId,
    type RuntimeMode,
-@@ -89,7 +90,7 @@ export function useComposerResume(input: ComposerResumeInput) {
+@@ -25,6 +26,7 @@ import type { useTimelineFollow } from "./useTimelineFollow";
+ import type { useUsageLimitsPanel } from "./useUsageLimitsPanel";
+ 
+ interface ComposerResumeInput {
++  readonly selectResumeAccount?: (selection: ModelSelection | undefined) => Promise<ModelSelection | undefined | null>;
+   readonly environmentId: EnvironmentId;
+   readonly routeThreadKey: string;
+   readonly currentRouteThreadKeyRef: { readonly current: string | null };
+@@ -89,7 +91,7 @@ export function useComposerResume(input: ComposerResumeInput) {
    const isResuming = resumingThreadKeys.has(routeThreadKey);
    const { sendInFlight: sendInFlightRef } = draftSendState(routeThreadKey);
  
@@ -202,17 +321,31 @@ index 8ec4693f..bbe5755f 100644
      if (
        !activeThread ||
        !canResume ||
-@@ -113,7 +114,8 @@ export function useComposerResume(input: ComposerResumeInput) {
+@@ -113,7 +115,11 @@ export function useComposerResume(input: ComposerResumeInput) {
        }
        // Read before the first await: the composer follows the route, so after the user switches
        // threads it holds the other thread's model.
 -      const modelSelection = composerRef.current?.getSendContext().selectedModelSelection;
-+      const modelSelection =
-+        override ?? composerRef.current?.getSendContext().selectedModelSelection;
++      const requested = override ?? composerRef.current?.getSendContext().selectedModelSelection;
++      const modelSelection = !override && input.selectResumeAccount
++        ? await input.selectResumeAccount(requested)
++        : requested;
++      if (modelSelection === null) return null;
        const createdAt = new Date().toISOString();
        const settingsResult = await persistThreadSettingsForNextTurn({
          threadId,
-@@ -167,5 +169,5 @@ export function useComposerResume(input: ComposerResumeInput) {
+@@ -147,7 +153,9 @@ export function useComposerResume(input: ComposerResumeInput) {
+       return resumeThreadQueue({ environmentId, input: { threadId } });
+     };
+     const result = await resume();
+-    if (result._tag === "Failure") {
++    if (result === null) {
++      setThreadError(threadId, "暂未找到支持当前模型且有可用额度的账号，已暂停恢复。请刷新用量后再试。");
++    } else if (result._tag === "Failure") {
+       if (!isAtomCommandInterrupted(result)) {
+         const error = squashAtomCommandFailure(result);
+         setThreadError(
+@@ -167,5 +175,5 @@ export function useComposerResume(input: ComposerResumeInput) {
      });
    };
  
@@ -380,7 +513,7 @@ index 90b81e8a..5fa07477 100644
    snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
    snoozePresets: Schema.optionalKey(SnoozePresetSettings),
 diff --git a/packages/shared/src/usageLimits.test.ts b/packages/shared/src/usageLimits.test.ts
-index d152f4e4..16fd079b 100644
+index d152f4e4..eadcde31 100644
 --- a/packages/shared/src/usageLimits.test.ts
 +++ b/packages/shared/src/usageLimits.test.ts
 @@ -1,6 +1,7 @@
@@ -401,7 +534,7 @@ index d152f4e4..16fd079b 100644
    unshownFailedHubAccounts,
  } from "./usageLimits.ts";
  
-@@ -221,6 +225,95 @@ describe("new thread model fallback", () => {
+@@ -221,6 +225,114 @@ describe("new thread model fallback", () => {
    );
  });
  
@@ -472,6 +605,25 @@ index d152f4e4..16fd079b 100644
 +    expect(codexQuotaNeedsRefresh(recovered, now)).toBe(false);
 +    expect(pick([...five, recovered])).toEqual({ ...selection, instanceId: "sixth" });
 +    expect(pick(five).instanceId).toBe("E");
++  });
++  it("resumes D on the only recovered account E with Sol Medium unchanged", () => {
++    const model = "gpt-6.2-sol";
++    const providers = ["A", "B", "C", "D", "E"].map((name) => ({
++      ...account(name, name === "E" ? 299 : 35, name === "E" ? 1 : 100),
++      models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
++    }));
++    const requested = {
++      instanceId: ProviderInstanceId.make("D"), model,
++      options: [{ id: "reasoningEffort", value: "medium" }],
++    };
++    const settings = {
++      ...DEFAULT_SERVER_SETTINGS, codexEarliestReset: true,
++      providerInstances: Object.fromEntries(
++        providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true, config: {} }]),
++      ),
++    };
++    expect(selectEarliestResetAccount(requested, providers, settings, ProjectId.make("project"),
++      now, requested.instanceId)).toEqual({ ...requested, instanceId: "E" });
 +  });
 +  it("routes before exhaustion and re-evaluates after reset without changing options", () => {
 +    const pool = [account("A", 163, 87), account("B", 143, 69), account("C", 12, 47)];
